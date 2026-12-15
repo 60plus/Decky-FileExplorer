@@ -437,16 +437,30 @@ Use Node.js with pnpm, and Python 3.10 or newer:
 
 ```sh
 pnpm install --frozen-lockfile
-python3 -m pip install --target vendor -r requirements.txt
 pnpm typecheck
-node --test tests/editor-text.mjs
+node --test tests/stage-plugin.mjs tests/editor-text.mjs tests/file-types.mjs tests/file-date.mjs
 pnpm build
 python3 -m unittest discover -s tests -v
 python3 scripts/package.py
+python3 scripts/verify-plugin-zip.py out/FileExplorer-*.zip --source . --version "$(node -p 'require("./package.json").version')"
+```
+
+`pnpm build` stages `defaults/` with the Python backend and the vendored libraries
+before compiling the frontend, because the official Decky CLI packs only `dist/`,
+`defaults/` and a fixed set of root files. A local package and a CLI build therefore
+contain the same files.
+
+The runtime Python dependencies are committed in `vendor/`, pinned by
+`vendor-requirements.txt` and recorded with per-file checksums in
+`vendor-manifest.json`. Rebuild them on Linux only when `requirements.txt` changes:
+
+```sh
+docker run --rm -v "$PWD:/app" -w /app python:3.12-slim sh scripts/prepare-vendor.sh
 ```
 
 The installable ZIP and SHA-256 checksum are written to `out/`.
 The archive tests use Linux's system libarchive. Runtime Python dependencies are included in the plugin ZIP.
+Bundled third-party libraries and their licenses are listed in [third-party notices](THIRD_PARTY_NOTICES.md).
 See [verification notes](docs/TESTING.md) for the tested environment and coverage.
 The manual source is in [docs/wiki](docs/wiki/Home.md); see
 [maintaining the wiki](docs/WIKI.md) for publishing matching documentation updates.

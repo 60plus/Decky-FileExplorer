@@ -1,9 +1,9 @@
 node_modules/
 dist/
 out/
+defaults/
 .reference-template/
 .work/
 __pycache__/
 *.pyc
-vendor/
 .venv/

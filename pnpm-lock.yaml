@@ -30,6 +30,9 @@ importers:
       '@types/react-dom':
         specifier: 18.3.0
         version: 18.3.0
+      rollup:
+        specifier: 4.64.5
+        version: 4.64.5
       typescript:
         specifier: 5.9.3
         version: 5.9.3

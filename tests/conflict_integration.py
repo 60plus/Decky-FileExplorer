@@ -30,6 +30,8 @@ def main():
             before = state['conflict']
             # A fresh client can answer after the original client has gone away.
             observer = Service(root, root/'settings')
+            # Session-only logins are shared by clients of the same plugin session.
+            observer.session_connections = service.profiles()
             try:
                 manager = Jobs(observer)
                 events = manager.notifications(False)
@@ -109,6 +111,24 @@ def main():
                     assert backup.exists() == (choice == 'backup')
                     if backup.exists(): assert backup.read_bytes() == b'remote old'
                     checks.append('SMB '+action+' '+choice)
+            for action in ('copy', 'move'):
+                source = left / ('smb-' + action + '-restart.txt')
+                source.write_bytes(b'restarted content')
+                target = shared / source.name
+                target.write_bytes(b'original target')
+                job = jobs.start_operation(action, [str(source)], remote)
+                owned.append(job['id'])
+                conflict = wait(job, lambda s: bool(s.get('conflict')))['conflict']
+                restarted = jobs.restart_conflict(job['id'], conflict['id'])
+                owned.append(restarted['id'])
+                done = wait(restarted, lambda s: s['status'] == 'done')
+                from fileexplorer.vfs import split
+                output = shared / split(done['outputs'][0])[1].lstrip('/')
+                assert output.read_bytes() == b'restarted content'
+                assert output.parent.name.startswith('FileExplorer retry ')
+                assert target.read_bytes() == b'original target'
+                assert source.exists() == (action == 'copy')
+                checks.append('SMB ' + action + ' restart from conflict through systemd queue')
             # Remote folders are replaced as units, preserving all old contents in .bak.
             folder = left/'Folder'; folder.mkdir(); (folder/'new').write_text('new')
             (shared/'Folder').mkdir(); (shared/'Folder/old-only').write_text('old')
@@ -120,9 +140,10 @@ def main():
         finally:
             for job_id in owned:
                 state = jobs.state(job_id)
-                if state and state['status'] == 'running':
+                if state and state['status'] in ('running', 'queued', 'paused'):
                     jobs.cancel(job_id)
-                    subprocess.run(['systemctl', '--user', 'stop', 'fileexplorer-job-'+job_id], env=systemd_environment(), capture_output=True)
+                    if state['status'] == 'running':
+                        subprocess.run(['systemctl', '--user', 'stop', 'fileexplorer-job-'+job_id], env=systemd_environment(), capture_output=True)
             service.shutdown()
             if process: process.terminate(); process.join(5)
 

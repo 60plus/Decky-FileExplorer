@@ -1,5 +1,6 @@
 import unittest
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
@@ -157,3 +158,81 @@ class ConcurrentMutationTests(unittest.TestCase):
         queued = self.jobs.start_operation('trash', self.files[:1])
         self.assertEqual(queued['status'], 'queued')
         self.assertIn('Resume or cancel', queued['phase'])
+
+    def test_foreign_directory_symlink_and_fifo_do_not_block_queue(self):
+        directory = self.jobs.root / ('mutation-' + 'a' * 32 + '.json')
+        directory.mkdir()
+        (directory / 'keep').write_text('unrelated')
+        link = self.jobs.root / ('mutation-' + 'b' * 32 + '.json')
+        link.symlink_to(self.files[0])
+        fifo = self.jobs.root / ('mutation-' + 'c' * 32 + '.json')
+        os.mkfifo(fifo)
+        self.assertEqual(self.submit(self.files[:1])[0]['status'], 'running')
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(Path(self.files[0]).read_text(), '0')
+        self.assertEqual((directory / 'keep').read_text(), 'unrelated')
+
+    def test_corrupt_abandoned_lease_is_removed_without_parsing(self):
+        lease = self.jobs.root / ('mutation-' + 'a' * 32 + '.json')
+        lease.write_text('{not complete')
+        self.assertEqual(self.submit(self.files[:1])[0]['status'], 'running')
+        self.assertFalse(lease.exists())
+
+    def test_corrupt_live_lease_holds_queue_and_mutations_until_owner_exits(self):
+        with self.jobs._mutation('rename', self.files[:1]):
+            lease = next(self.jobs.root.glob('mutation-*.json'))
+            lease.write_text('{not complete')
+            queued = self.submit(self.files[1:2])[0]
+            self.assertEqual(queued['status'], 'queued')
+            self.assertIn('unreadable', queued['phase'])
+            self.assertTrue(self.jobs.list_jobs())
+            with self.assertRaisesRegex(ValueError, 'reservation cannot be read'):
+                self.jobs.rename(self.files[2], 'new.txt')
+            self.assertTrue(Path(self.files[2]).exists())
+        self.jobs.pump()
+        self.assertEqual(self.jobs.state(queued['id'])['status'], 'running')
+
+    def test_invalid_live_lease_shapes_are_not_trusted(self):
+        invalid = [[], {}, [None], [{}], [{'scope': 'local', 'path': '/', 'write': 'yes'}],
+                   [{'scope': ['nas', 445], 'path': '/', 'write': True}],
+                   [{'scope': 'unknown', 'path': '/', 'write': True}],
+                   [{'scope': 'local', 'path': '/', 'write': False}],
+                   [{'scope': 'local', 'path': 'relative', 'write': True}]]
+        with self.jobs._mutation('rename', self.files[:1]):
+            lease = next(self.jobs.root.glob('mutation-*.json'))
+            for claims in invalid:
+                with self.subTest(claims=claims):
+                    lease.write_text(json.dumps(claims))
+                    with self.jobs.locked():
+                        self.assertIsNone(self.jobs._mutation_claims())
+
+    def test_unreadable_lease_preserves_pending_work_and_recovers_after_readable(self):
+        real_open = os.open
+        with self.jobs._mutation('rename', self.files[:1]):
+            lease = next(self.jobs.root.glob('mutation-*.json'))
+            def inaccessible(path, *args, **kwargs):
+                if Path(path) == lease: raise PermissionError('Access denied')
+                return real_open(path, *args, **kwargs)
+            with patch('fileexplorer.jobs.os.open', side_effect=inaccessible):
+                queued = self.submit(self.files[:1])[0]
+                self.assertEqual(queued['status'], 'queued')
+                self.assertIn('unreadable', queued['phase'])
+                self.assertTrue((self.jobs._folder(queued['id']) / 'request.json').is_file())
+            self.jobs.pump()
+            self.assertEqual(self.jobs.state(queued['id'])['status'], 'queued')
+            self.assertNotIn('unreadable', self.jobs.state(queued['id'])['phase'])
+        self.jobs.pump()
+        self.assertEqual(self.jobs.state(queued['id'])['status'], 'running')
+
+    def test_bad_live_lease_blocks_conflict_replacement_but_allows_cancel(self):
+        copied = self.submit(self.files[:1])[0]
+        folder = self.jobs._folder(copied['id'])
+        atomic_json(folder / 'conflict.json', dict(id='choice', target=self.files[1], backup=self.files[1]+'.bak'))
+        with self.jobs._mutation('rename', self.files[2:3]):
+            next(self.jobs.root.glob('mutation-*.json')).write_text('null')
+            for choice in ('overwrite', 'backup', 'rename'):
+                with self.subTest(choice=choice):
+                    with self.assertRaisesRegex(ValueError, 'reservation cannot be read'):
+                        self.jobs.resolve_conflict(copied['id'], 'choice', choice, name='new.txt')
+                    self.assertFalse((folder / 'conflict-response.json').exists())
+            self.assertTrue(self.jobs.resolve_conflict(copied['id'], 'choice', 'cancel'))

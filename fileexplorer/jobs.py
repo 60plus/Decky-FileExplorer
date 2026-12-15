@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -157,7 +158,10 @@ class Jobs:
                     for target in targets:
                         scope, path = identity(fs, target)
                         reservations.append(dict(scope=scope, path=path.rstrip('/') or '/', write=True))
-                    if transfer_paths.overlaps(reservations, self._mutation_claims()):
+                    mutations = self._mutation_claims()
+                    if mutations is None:
+                        raise ValueError('A file-operation reservation cannot be read. Wait for that operation to finish before replacing files.')
+                    if transfer_paths.overlaps(reservations, mutations):
                         raise ValueError('This name is being changed. Wait for that operation to finish.')
                     for other in self.all_states():
                         if other['id'] != job_id and other['status'] == 'running':
@@ -180,6 +184,8 @@ class Jobs:
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             state = self.state(job_id)
+            if state is None:
+                raise ValueError('This transfer is no longer available. Start it again from the file list.')
             if state['status'] != 'running': break
             time.sleep(.1)
         else: raise ValueError('The transfer is still stopping. Try again from its recovery options.')
@@ -188,13 +194,15 @@ class Jobs:
         with self.locked():
             plan = json.loads((self._folder(job_id) / 'plan.json').read_text())
             sources = plan['sources'][state.get('completed', 0):]
-            from .vfs import VFS, join
-            fs = VFS(self.service.profiles())
-            try:
-                destination = join(plan['destination'], 'FileExplorer retry ' + time.strftime('%Y-%m-%d %H-%M-%S') + '-' + uuid.uuid4().hex[:6])
-                fs.mkdir(destination)
-            finally: fs.close()
-            return self.start(state['action'], sources, destination)
+            destination = self._restart_destination(plan)
+            return self.start_operation(state['action'], sources, destination, _create_destination=True)
+
+    @staticmethod
+    def _restart_destination(plan):
+        from .vfs import join, parent
+        # A failed folder creation must not put the next retry inside a missing folder.
+        destination = parent(plan['destination']) if plan.get('create_destination') else plan['destination']
+        return join(destination, 'FileExplorer retry ' + time.strftime('%Y-%m-%d %H-%M-%S') + '-' + uuid.uuid4().hex[:6])
 
     def retry(self, job_id, mode):
         if mode not in ('resume', 'restart'): raise ValueError('Choose Resume or Start again.')
@@ -224,33 +232,69 @@ class Jobs:
                         profiles.pop(key)
                         atomic_json(path, value)
 
-    def start_operation(self, action, sources, destination=None, options=None):
+    def start_operation(self, action, sources, destination=None, options=None, _create_destination=False):
         with self.locked():
             if sum(s['status'] in ('running', 'queued', 'paused') for s in self.list_jobs()) >= 10000:
                 raise ValueError('The queue supports up to 10,000 pending items.')
-            state = self.start(action, sources, destination, options=options, _deferred=True)
+            state = self.start(action, sources, destination, options=options, _deferred=True,
+                               _create_destination=_create_destination)
             self.pump()
             self.ensure_dispatcher()
             self._prune(None)
             return self.state(state['id'])
 
     def _mutation_claims(self):
-        """Read live file changes under manager.lock; discard crashed owners' leases."""
+        """Return live claims, or None when a possible live owner cannot be checked."""
         import fcntl
         result = []
         for path in self.root.glob('mutation-*.json'):
             if not re.fullmatch(r'mutation-[a-f0-9]{32}\.json', path.name): continue
-            try: fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+            try:
+                # A mutation only creates regular files. Do not follow links or open
+                # foreign directories/devices/FIFOs (which could block this manager).
+                if not stat.S_ISREG(path.lstat().st_mode): continue
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             except FileNotFoundError: continue
-            with os.fdopen(fd, 'r+') as handle:
-                try: fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError: result.extend(json.load(handle))
-                else: path.unlink(missing_ok=True)
+            except OSError: return None
+            with os.fdopen(fd, 'r', encoding='utf-8') as handle:
+                try:
+                    if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode): return None
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    try:
+                        if os.fstat(handle.fileno()).st_size > 1024 * 1024: return None
+                        claims = json.load(handle)
+                    except (OSError, ValueError, RecursionError): return None
+                    if not self._valid_mutation_claims(claims): return None
+                    result.extend(claims)
+                except OSError: return None
+                else:
+                    # No lock owner remains; even a corrupt file is safe to ignore.
+                    try: path.unlink(missing_ok=True)
+                    except OSError: pass
         return result
+
+    @staticmethod
+    def _valid_mutation_claims(claims):
+        if not isinstance(claims, list) or not claims: return False
+        for claim in claims:
+            if not isinstance(claim, dict): return False
+            scope = claim.get('scope')
+            if not (scope == 'local' or
+                    isinstance(scope, list) and len(scope) == 3 and
+                    isinstance(scope[0], str) and scope[0] and isinstance(scope[2], str) and scope[2] and
+                    type(scope[1]) is int and 1 <= scope[1] <= 65535):
+                return False
+            if not isinstance(claim.get('path'), str) or not claim['path'].startswith('/'): return False
+            if claim.get('write') is not True: return False
+        return True
 
     def _check_mutation(self, action, paths):
         claims = transfer_paths.resources(action, paths, None, None, self.service.profiles(), self.service.home)
-        if transfer_paths.overlaps(claims, self._mutation_claims()):
+        mutations = self._mutation_claims()
+        if mutations is None:
+            raise ValueError('A file-operation reservation cannot be read. Wait for that operation to finish before changing files.')
+        if transfer_paths.overlaps(claims, mutations):
             raise ValueError('This file or folder is already being changed. Wait for that operation to finish.')
         for state in self.list_jobs():
             if state['status'] not in ('running', 'queued', 'paused'): continue
@@ -291,7 +335,7 @@ class Jobs:
             return self.service.rename(location, name)
 
     def start(self, action, sources, destination=None, retry_id=None, retry_mode=None, options=None,
-              _deferred=False, _queue=None, _runtime_owner=None):
+              _deferred=False, _queue=None, _runtime_owner=None, _create_destination=False):
         with self.locked():
             if not _deferred and any(s['status'] in ('running', 'queued', 'paused') for s in self.all_states()):
                 raise ValueError('Another operation is already running or queued')
@@ -308,12 +352,10 @@ class Jobs:
                     # Session-only logins belong to this unfinished job, not Settings.
                     profiles = {**json.loads((retry_folder / 'connections.json').read_text()), **profiles}
                 if retry_mode == 'restart':
-                    from .vfs import VFS, join
-                    fs = VFS(profiles)
-                    try:
-                        destination = join(destination, 'FileExplorer retry ' + time.strftime('%Y-%m-%d %H-%M-%S') + '-' + uuid.uuid4().hex[:6])
-                        fs.mkdir(destination)
-                    finally: fs.close()
+                    destination = self._restart_destination(plan)
+                    _create_destination = True
+                elif retry_mode == 'resume':
+                    _create_destination = plan.get('create_destination', False)
             sources = self.service.validate_job(action, sources, destination)
             options = packing.options(options) if action == 'pack' else None
             used = set()
@@ -326,6 +368,8 @@ class Jobs:
             if any(key not in profiles for key in used): raise ValueError('A login for this copy was forgotten or is unavailable. Reconnect its share and start a new copy.')
             profiles = credentials.protect_profiles({key: profiles[key] for key in used})
             reservations = transfer_paths.resources(action, sources, destination, options, profiles, self.service.home)
+            if _create_destination:
+                reservations += transfer_paths.resources('mkdir', [destination], None, None, profiles, self.service.home)
             if retry_folder and retry_mode in ('resume', 'discard') and plan.get('resources'):
                 reservations += plan['resources']
             job_id = uuid.uuid4().hex
@@ -343,7 +387,11 @@ class Jobs:
             recoverable = action == 'copy' and not any(archive.is_location(p) for p in sources)
             request['recoverable'] = recoverable
             request['discard_only'] = retry_mode == 'discard'
-            atomic_json(folder / 'plan.json', dict(action=action, sources=sources, destination=destination, options=options, resources=reservations))
+            # Folder creation is network I/O: run it in the queued worker only after
+            # pump has reserved the source and the entire new destination folder.
+            request['create_destination'] = _create_destination
+            atomic_json(folder / 'plan.json', dict(action=action, sources=sources, destination=destination,
+                        options=options, resources=reservations, create_destination=_create_destination))
             if retry_folder and retry_mode in ('resume', 'discard') and (retry_folder / 'copy.jsonl').exists():
                 shutil.copyfile(retry_folder / 'copy.jsonl', folder / 'copy.jsonl')
                 os.chmod(folder / 'copy.jsonl', 0o600)
@@ -452,6 +500,14 @@ class Jobs:
             states = self.list_jobs()
             active = [s for s in states if s['status'] == 'running']
             mutations = self._mutation_claims()
+            if mutations is None:
+                for state in states:
+                    if state['status'] != 'queued': continue
+                    phase = 'Waiting for an unreadable file-operation reservation'
+                    if state.get('phase') != phase:
+                        state.update(phase=phase, updated=time.time())
+                        atomic_json(self._folder(state['id']) / 'state.json', state)
+                return
             cache = {}
             for state in sorted((s for s in states if s['status'] == 'queued'), key=lambda s: s['sequence']):
                 if len(active) >= 5: break

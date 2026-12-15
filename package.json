@@ -1,11 +1,12 @@
 {
   "name": "decky-fileexplorer",
-  "version": "0.8.2",
+  "version": "0.8.5",
   "description": "Two panels. One controller. A file manager for Decky Loader.",
   "type": "module",
   "license": "MIT",
+  "repository": "https://github.com/60plus/Decky-FileExplorer",
   "scripts": {
-    "build": "rollup -c",
+    "build": "node scripts/stage-plugin.mjs && rollup -c",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
@@ -16,6 +17,7 @@
     "@decky/rollup": "1.0.2",
     "@types/react": "18.3.3",
     "@types/react-dom": "18.3.0",
+    "rollup": "4.64.5",
     "typescript": "5.9.3"
   },
   "peerDependencies": {

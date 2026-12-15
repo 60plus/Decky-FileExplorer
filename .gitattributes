@@ -1,3 +1,6 @@
 * text=auto eol=lf
 *.png binary
 *.zip binary
+# Hash-locked vendor tree: store the installed bytes verbatim, because
+# vendor-manifest.json records their checksums and pip writes CRLF in RECORD.
+vendor/** -text

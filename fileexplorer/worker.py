@@ -8,7 +8,7 @@ from pathlib import Path
 root = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(root / 'vendor'), str(root)]
 from fileexplorer.jobs import atomic_json
-from fileexplorer.service import Service, error_message
+from fileexplorer.service import Cancelled, Service, error_message
 
 
 def discard_partial(folder, service, request, state):
@@ -28,6 +28,28 @@ def discard_partial(folder, service, request, state):
         fs.close()
         state['updated'] = time.time()
         atomic_json(folder / 'state.json', state)
+
+
+def prepare_destination(folder, service, request, state):
+    """Create a restart folder without holding the queue manager lock."""
+    if not request.get('create_destination'): return
+    from fileexplorer.vfs import VFS
+    if service.cancel.is_set() or (folder / 'cancel').exists():
+        raise Cancelled('Transfer cancelled before creating its destination.')
+    state.update(phase='Creating restart folder', current=request['destination'], updated=time.time())
+    atomic_json(folder / 'state.json', state)
+    fs = VFS(service.profiles())
+    try:
+        # Never reuse a folder of uncertain ownership after a crash or name race.
+        fs.mkdir(request['destination'])
+    finally:
+        fs.close()
+    plan_path = folder / 'plan.json'
+    plan = json.loads(plan_path.read_text())
+    plan['create_destination'] = False
+    atomic_json(plan_path, plan)
+    if service.cancel.is_set() or (folder / 'cancel').exists():
+        raise Cancelled('Transfer cancelled. The empty restart folder was kept.')
 
 
 def run(folder):
@@ -52,6 +74,7 @@ def run(folder):
             discard_partial(folder, service, request, previous)
             if not previous.get('cleanup_pending'): (folder / 'connections.json').unlink(missing_ok=True)
             return
+        prepare_destination(folder, service, request, previous)
         service.start(request['action'], request['sources'], request['destination'], options=request.get('options'))
         events = []
         while True:
@@ -81,7 +104,8 @@ def run(folder):
             atomic_json(folder / 'state.json', state)
             time.sleep(.2)
     except Exception as error:
-        previous.update(status='error', error=error_message(error), speed=0, updated=time.time())
+        previous.update(status='cancelled' if isinstance(error, Cancelled) else 'error',
+                        error=error_message(error), speed=0, updated=time.time())
         atomic_json(folder / 'state.json', previous)
     finally:
         (folder / 'request.json').unlink(missing_ok=True)

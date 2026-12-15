@@ -1,5 +1,34 @@
 # Testing and validation
 
+## Release 0.8.5
+
+This release covers everything since 0.8.2, including the 0.8.3 conflict and queue
+fixes and the 0.8.4 packaging fix. The ZIP contains 183 runtime files and is
+2,276,912 bytes. The GitHub updater is unchanged from 0.8.2.
+
+SHA-256:
+`88478e1a968cfb4fc0251c8d5191e065701183e6ab60e5d5cf8005336a4c22a1`.
+
+- 221 Python tests and 13 JavaScript tests passed, with TypeScript checking and
+  the production build. The restart and queue behaviour is covered by automated
+  tests: a restarted move that waits for a live source without network traffic,
+  deferred destination creation on SMB, the five-operation limit, a failed
+  destination creation followed by Resume, and cancellation before and during
+  creation. These are test-suite runs, not separate device sessions.
+- The package is built only from committed sources. Every file in the ZIP was
+  compared against the source tree, and the 143 bundled library files against the
+  per-file checksums in `vendor-manifest.json`. The libraries are rebuilt from
+  hash-pinned wheels, so a rebuild can be checked against the same list.
+- A build from a clean clone of this repository produces identical file content;
+  the two archives differ only in the timestamps stored in the ZIP.
+- The package was installed on a SteamOS 3.8.28 PC. All 183 installed files
+  matched it byte for byte, with nothing extra in the plugin directory, and
+  existing preferences were preserved. The copy used for that check differs from
+  the published archive in `README.md` alone, which gained this repository's build
+  instructions afterwards; no runtime file differs.
+- Interface behaviour was not re-checked on a handheld for this release. It is
+  unchanged since 0.8.2, which was checked on both devices.
+
 ## Release 0.8.2
 
 The ZIP contains 183 runtime files and is 2,312,844 bytes. The GitHub updater is
